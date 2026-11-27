@@ -1,0 +1,685 @@
+!pip install mlflow
+
+import pandas as pd
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader, TensorDataset
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.metrics import accuracy_score
+import warnings
+import time
+from google.cloud import storage
+from google.colab import auth
+import mlflow
+import mlflow.pytorch
+import itertools
+warnings.filterwarnings('ignore')
+
+# Define hyperparameters for SVM and Deep Neural Network
+SVM_RANDOM_STATE = 42
+SVM_MAX_ITER = 1000
+
+# PyTorch Neural Network Hyperparameters
+NN_INPUT_SIZE = 8  # Number of preprocessed features
+NN_HIDDEN_SIZE = 200 #1000
+NN_EPOCHS = 100
+NN_BATCH_SIZE = 20
+NN_LEARNING_RATE = 0.001
+NN_RANDOM_STATE = 42
+
+# Device selection
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {DEVICE}")
+
+# Set random seeds for reproducibility
+torch.manual_seed(NN_RANDOM_STATE)
+np.random.seed(NN_RANDOM_STATE)
+
+# --- GCP Configuration ---
+PROJECT_ID = "Dh-inf-project"
+BUCKET_NAME = "diabetes-dh-data"
+
+auth.authenticate_user()
+
+# Load the Titanic dataset splits from GCS sharded folder
+train_url = f"gs://{BUCKET_NAME}/sharded/train.csv"
+dev_url = f"gs://{BUCKET_NAME}/sharded/dev.csv"
+test_url = f"gs://{BUCKET_NAME}/sharded/test.csv"
+
+# Reading the files using pandas
+df_train = pd.read_csv(train_url)
+df_dev = pd.read_csv(dev_url)
+df_test = pd.read_csv(test_url)
+
+print(f"Loaded train shape: {df_train.shape}, dev shape: {df_dev.shape}, test shape: {df_test.shape}")
+
+# Preparing features
+features = ['patient_id','age','gender','city','bmi',	'family_history_diabetes',
+'physical_activity_level',
+'diet_type',
+'smoking_status',
+'alcohol_consumption',
+'hours_sleep_per_night',
+'stress_level',
+'fasting_blood_sugar',
+'hba1c_level',
+'blood_pressure_systolic',
+'blood_pressure_diastolic',
+'waist_circumference_cm',
+'income_bracket',
+'diabetes_risk']
+
+
+
+# Helper function to process each dataset split consistently
+def preprocess_split(df_split):
+    df_processed = df_split[features].copy()
+
+    # Fill missing values using training set statistics or defaults
+    df_processed['age'].fillna(df_train['age'].median(), inplace=True)
+     # Fdf_processed['gender'].fillna(df_train['gender'].mode(), inplace=True)
+    df_processed['bmi'].fillna(df_train['bmi'].mode()[0], inplace=True)
+
+    # Convert categorical features to numeric
+    df_processed = pd.get_dummies(df_processed, columns=['gender','family_history_diabetes'], drop_first=True)
+
+    # Ensure both splits have the exact same columns after dummy encoding
+    expected_columns = ['patient_id','age','gender','bmi','family_history_diabetes']
+    for col in expected_columns:
+        if col not in df_processed.columns:
+            df_processed[col] = 0
+    return df_processed[expected_columns]
+
+# Prepare features for both Train and Dev splits
+X_train = preprocess_split(df_train)
+y_train = df_train['diabetes_risk']
+
+X_test = preprocess_split(df_dev)
+y_test = df_dev['diabetes_risk']
+
+
+# HIGH = 1, LOW/MODERATE = 0
+
+y_train = (y_train.str.strip().str.upper() == 'HIGH').astype(int)
+y_test = (y_test.str.strip().str.upper() == 'HIGH').astype(int)
+
+
+
+print(f"Final shapes - X_train: {X_train.shape}, X_test (dev): {X_test.shape}")
+
+#Feature Normalization
+scaler = StandardScaler()
+X_train_scaled = scaler.fit_transform(X_train)
+X_test_scaled = scaler.transform(X_test)
+
+# Define PyTorch MLP Model Architecture
+class DiabetesMLP(nn.Module):
+    def __init__(self, input_size, hidden_size):
+        super(DiabetesMLP, self).__init__()
+        self.network = nn.Sequential(
+            nn.Linear(input_size, hidden_size),
+            nn.Sigmoid(),
+            nn.Linear(hidden_size, hidden_size),
+            nn.Sigmoid(),
+            nn.Linear(hidden_size, hidden_size),
+            nn.Sigmoid(),
+            nn.Linear(hidden_size, 1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x):
+        return self.network(x)
+
+# Explicitly set tracking URI and enable the file store backend
+import os
+os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
+os.makedirs("/content/mlruns_clean", exist_ok=True)
+#if you set a remote tracking server here then you can inspect the results via web UI too (see future tasks part at the end)
+mlflow.set_tracking_uri("file:///content/mlruns_clean")
+
+# Ensure the active experiment is created/set before running any start_run calls
+mlflow.set_experiment("DIABETES_Grid_Search")
+
+def train_and_eval_pytorch_mlflow(X_tr, y_tr, X_te, y_te, device, hidden_size, lr, run_name):
+    with mlflow.start_run(run_name=run_name) as run:
+        start_time = time.time()
+
+        # Convert data to PyTorch Tensors and cast to float32
+        X_tr_t = torch.FloatTensor(np.array(X_tr).astype(np.float32)).to(device)
+        y_tr_t = torch.FloatTensor(np.array(y_tr).astype(np.float32)).unsqueeze(1).to(device)
+        X_te_t = torch.FloatTensor(np.array(X_te).astype(np.float32)).to(device)
+
+        dataset = TensorDataset(X_tr_t, y_tr_t)
+        loader = DataLoader(dataset, batch_size=NN_BATCH_SIZE, shuffle=True)
+
+        # Instantiate model, loss, and optimizer
+        model = DiabetesMLP(X_tr.shape[1], hidden_size).to(device)
+        criterion = nn.BCELoss()
+        optimizer = optim.Adam(model.parameters(), lr=lr)
+
+        # Log hyperparameters to MLflow
+        mlflow.log_param("input_size", X_tr.shape[1])
+        mlflow.log_param("hidden_size", hidden_size)
+        mlflow.log_param("epochs", NN_EPOCHS)
+        mlflow.log_param("batch_size", NN_BATCH_SIZE)
+        mlflow.log_param("learning_rate", lr)
+        mlflow.log_param("device", str(device))
+
+        loss_history = []
+
+        # Training loop
+        model.train()
+        for epoch in range(NN_EPOCHS):
+            epoch_loss = 0.0
+            for batch_x, batch_y in loader:
+                optimizer.zero_grad()
+                outputs = model(batch_x)
+                loss = criterion(outputs, batch_y)
+                loss.backward()
+                optimizer.step()
+                epoch_loss += loss.item() * batch_x.size(0)
+
+            avg_epoch_loss = epoch_loss / len(X_tr)
+            loss_history.append(avg_epoch_loss)
+            mlflow.log_metric("loss", avg_epoch_loss, step=epoch)
+
+        # Evaluation
+        model.eval()
+        with torch.no_grad():
+            predictions = model(X_te_t).cpu().numpy()
+            predictions = (predictions > 0.5).astype(int)
+            acc = accuracy_score(y_te, predictions)
+
+        duration = time.time() - start_time
+
+        # Log final metrics and model
+        mlflow.log_metric("accuracy", acc)
+        mlflow.log_metric("duration_seconds", duration)
+        mlflow.pytorch.log_model(model, "model", serialization_format="pickle")
+
+        print(f"[{run_name}] Accuracy: {acc:.4f}, Duration: {duration:.2f}s")
+
+    return acc, loss_history, model, duration
+
+# Define Grid Search Parameters
+#hidden_sizes = [100, 500, 1000]
+#learning_rates = [0.1, 0.01, 0.001]
+
+hidden_sizes = [50, 100, 300]
+learning_rates = [0.2, 0.1, 0.0005]
+
+best_acc = 0.0
+best_params = {}
+best_model = None
+
+print("=== Starting Grid Search with MLflow Logging ===")
+for hs, lr in itertools.product(hidden_sizes, learning_rates):
+    # Include formatted timestamp in the run name
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    run_title = f"Diabetes_MLP_HS_{hs}_LR_{lr}_{timestamp}"
+    torch.manual_seed(NN_RANDOM_STATE)
+    np.random.seed(NN_RANDOM_STATE)
+    acc, loss_hist, model, duration = train_and_eval_pytorch_mlflow(
+        X_train_scaled, y_train, X_test_scaled, y_test, DEVICE, hs, lr, run_name=run_title
+    )
+    if acc > best_acc:
+        best_acc = acc
+        best_params = {"hidden_size": hs, "learning_rate": lr}
+        best_model = model
+
+print("\n=== Best Hyperparameter Set Found ===")
+print(f"Best Parameters: {best_params}")
+print(f"Best Accuracy:   {best_acc:.4f}")
+
+import mlflow
+from mlflow.tracking import MlflowClient
+
+# 1. Search and retrieve the most recent MLflow run
+runs_df = mlflow.search_runs(order_by=["attribute.start_time DESC"], max_results=1)
+
+if not runs_df.empty:
+    latest_run = runs_df.iloc[0]
+    run_id = latest_run["run_id"]
+    run_name = latest_run["tags.mlflow.runName"]
+
+    print(f"=== Latest MLflow Run: {run_name} (ID: {run_id}) ===\n")
+
+    # 2. Access logged Hyperparameters
+    print("--- Logged Parameters ---")
+    params = {k.replace("params.", ""): v for k, v in latest_run.items() if k.startswith("params.")}
+    for param_name, param_val in params.items():
+        print(f"{param_name}: {param_val}")
+
+    # 3. Access logged final Metrics
+    print("\n--- Logged Summary Metrics ---")
+    metrics = {k.replace("metrics.", ""): v for k, v in latest_run.items() if k.startswith("metrics.")}
+    for metric_name, metric_val in metrics.items():
+        if metric_name != "loss": # loss is logged per-step, we'll fetch its history below
+            print(f"{metric_name}: {metric_val}")
+
+    # 4. Access full metric history (e.g. Training Loss per epoch)
+    client = MlflowClient()
+    loss_history = client.get_metric_history(run_id, "loss")
+
+    print("\n--- Training Loss History (First 5 and Last 5 Epochs) ---")
+    print(f"Total epochs logged: {len(loss_history)}")
+
+    # Display head of loss history
+    for i, metric in enumerate(loss_history[:5]):
+        print(f"  Epoch {metric.step}: Loss = {metric.value:.4f}")
+    print("  ...")
+    # Display tail of loss history
+    for i, metric in enumerate(loss_history[-5:]):
+        print(f"  Epoch {metric.step}: Loss = {metric.value:.4f}")
+else:
+    print("No MLflow runs found. Make sure you run the training cell first to log data!")
+
+import os
+import torch
+from torch.profiler import (
+    profile,
+    ProfilerActivity,
+    schedule,
+    record_function
+)
+
+PROFILE_DIR = "/content/diabetes_profiler"
+os.makedirs(PROFILE_DIR, exist_ok=True)
+
+print("PyTorch version:", torch.__version__)
+print("Device:", DEVICE)
+print("CUDA available:", torch.cuda.is_available())
+
+def profile_diabetes_model(
+    X_train,
+    y_train,
+    hidden_size=200,
+    learning_rate=0.001,
+    batch_size=20,
+    device=DEVICE
+):
+
+    print("\n=== Starting Diabetes DNN Profiling ===")
+
+    # Prepare tensors
+    X_tensor = torch.tensor(
+        np.asarray(X_train),
+        dtype=torch.float32
+    )
+
+    y_tensor = torch.tensor(
+        np.asarray(y_train),
+        dtype=torch.float32
+    ).reshape(-1, 1)
+
+    dataset = TensorDataset(X_tensor, y_tensor)
+
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=True
+    )
+
+    # Initialize model
+    model = DiabetesMLP(
+        input_size=X_train.shape[1],
+        hidden_size=hidden_size
+    ).to(device)
+
+    criterion = nn.BCELoss()
+
+    optimizer = optim.Adam(
+        model.parameters(),
+        lr=learning_rate
+    )
+
+    # CPU and optional CUDA profiling
+    activities = [ProfilerActivity.CPU]
+
+    if device.type == "cuda":
+        activities.append(ProfilerActivity.CUDA)
+
+    # Warm-up before profiling
+    model.train()
+
+    warmup_iterator = iter(loader)
+
+    for _ in range(3):
+        try:
+            batch_x, batch_y = next(warmup_iterator)
+        except StopIteration:
+            break
+
+        batch_x = batch_x.to(device)
+        batch_y = batch_y.to(device)
+
+        optimizer.zero_grad(set_to_none=True)
+
+        output = model(batch_x)
+        loss = criterion(output, batch_y)
+
+        loss.backward()
+        optimizer.step()
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats(device)
+
+    # Profile selected training iterations
+    profiled_steps = 0
+
+    with profile(
+        activities=activities,
+        schedule=schedule(
+            wait=1,
+            warmup=1,
+            active=5,
+            repeat=1
+        ),
+        on_trace_ready=torch.profiler.tensorboard_trace_handler(
+            PROFILE_DIR
+        ),
+        record_shapes=True,
+        profile_memory=True,
+        with_stack=False
+    ) as prof:
+
+        model.train()
+
+        for batch_x, batch_y in loader:
+
+            batch_x = batch_x.to(device)
+            batch_y = batch_y.to(device)
+
+            with record_function("training_forward_pass"):
+                optimizer.zero_grad(set_to_none=True)
+
+                outputs = model(batch_x)
+
+                loss = criterion(outputs, batch_y)
+
+            with record_function("training_backward_pass"):
+                loss.backward()
+
+            with record_function("optimizer_update"):
+                optimizer.step()
+
+            prof.step()
+            profiled_steps += 1
+
+            # Stop after a representative number of batches
+            if profiled_steps >= 7:
+                break
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    # Print profiling summary
+    print("\n=== CPU Profiling Results ===")
+
+    print(
+        prof.key_averages().table(
+            sort_by="self_cpu_time_total",
+            row_limit=20
+        )
+    )
+
+    if device.type == "cuda":
+        print("\n=== CUDA Profiling Results ===")
+
+        print(
+            prof.key_averages().table(
+                sort_by="self_cuda_time_total",
+                row_limit=20
+            )
+        )
+
+        print(
+            "\nPeak GPU memory:",
+            round(
+                torch.cuda.max_memory_allocated(device) / (1024 ** 2),
+                2
+            ),
+            "MB"
+        )
+
+    print("\nProfiler traces saved to:", PROFILE_DIR)
+
+    return model, prof
+
+!pip install tensorboard
+
+%load_ext tensorboard
+%tensorboard --logdir /content/diabetes_profiler
+
+!pip install -q tensorboard torch-tb-profiler
+
+import torch
+import tensorboard
+
+print("PyTorch:", torch.__version__)
+print("TensorBoard:", tensorboard.__version__)
+
+import os
+
+PROFILE_DIR = "/content/diabetes_profiler"
+
+print("Directory exists:", os.path.exists(PROFILE_DIR))
+
+for root, dirs, files in os.walk(PROFILE_DIR):
+    print("\nFolder:", root)
+
+    for file in files:
+        print("File:", file)
+
+import os
+import torch
+import numpy as np
+
+from torch.profiler import (
+    profile,
+    ProfilerActivity,
+    schedule,
+    record_function
+)
+
+PROFILE_DIR = "/content/diabetes_profiler"
+
+os.makedirs(PROFILE_DIR, exist_ok=True)
+
+
+def profile_diabetes_model(
+    X_train,
+    y_train,
+    hidden_size=200,
+    learning_rate=0.001,
+    batch_size=20,
+    device=DEVICE
+):
+
+    print("=== Starting Diabetes Model Profiling ===")
+
+    # Prepare CPU tensors
+    X_tensor = torch.tensor(
+        np.asarray(X_train),
+        dtype=torch.float32
+    )
+
+    y_tensor = torch.tensor(
+        np.asarray(y_train),
+        dtype=torch.float32
+    ).reshape(-1, 1)
+
+    dataset = TensorDataset(X_tensor, y_tensor)
+
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=True
+    )
+
+    total_batches = len(loader)
+
+    print("Available batches:", total_batches)
+
+    if total_batches == 0:
+        raise ValueError("Training dataset contains no batches.")
+
+    # Initialize model
+    model = DiabetesMLP(
+        input_size=X_train.shape[1],
+        hidden_size=hidden_size
+    ).to(device)
+
+    criterion = nn.BCELoss()
+
+    optimizer = optim.Adam(
+        model.parameters(),
+        lr=learning_rate
+    )
+
+    activities = [ProfilerActivity.CPU]
+
+    if device.type == "cuda":
+        activities.append(ProfilerActivity.CUDA)
+
+    # Dynamically configure schedule
+    warmup_steps = 1 if total_batches >= 2 else 0
+
+    active_steps = min(
+        5,
+        total_batches - warmup_steps
+    )
+
+    print("Warmup steps:", warmup_steps)
+    print("Active profiling steps:", active_steps)
+
+    # Trace handler
+    trace_handler = torch.profiler.tensorboard_trace_handler(
+        PROFILE_DIR
+    )
+
+    prof_schedule = schedule(
+        wait=0,
+        warmup=warmup_steps,
+        active=active_steps,
+        repeat=1
+    )
+
+    model.train()
+
+    with profile(
+        activities=activities,
+        schedule=prof_schedule,
+        on_trace_ready=trace_handler,
+        record_shapes=True,
+        profile_memory=True,
+        with_stack=False
+    ) as prof:
+
+        for step, (batch_x, batch_y) in enumerate(loader):
+
+            if step >= warmup_steps + active_steps:
+                break
+
+            batch_x = batch_x.to(device)
+            batch_y = batch_y.to(device)
+
+            with record_function("forward_pass"):
+
+                optimizer.zero_grad(set_to_none=True)
+
+                outputs = model(batch_x)
+
+                loss = criterion(outputs, batch_y)
+
+            with record_function("backward_pass"):
+
+                loss.backward()
+
+            with record_function("optimizer_step"):
+
+                optimizer.step()
+
+            prof.step()
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    print("\n=== CPU Profiling Summary ===")
+
+    print(
+        prof.key_averages().table(
+            sort_by="self_cpu_time_total",
+            row_limit=20
+        )
+    )
+
+    if device.type == "cuda":
+
+        print("\n=== GPU Profiling Summary ===")
+
+        print(
+            prof.key_averages().table(
+                sort_by="self_cuda_time_total",
+                row_limit=20
+            )
+        )
+
+        print(
+            "Peak GPU memory:",
+            round(
+                torch.cuda.max_memory_allocated(device) / (1024 ** 2),
+                2
+            ),
+            "MB"
+        )
+
+    print("\nProfiling completed.")
+    print("Trace directory:", PROFILE_DIR)
+
+    return model, prof
+
+# Remove old traces to avoid confusion
+import shutil
+
+if os.path.exists(PROFILE_DIR):
+    shutil.rmtree(PROFILE_DIR)
+
+os.makedirs(PROFILE_DIR, exist_ok=True)
+
+profiled_model, profiler_results = profile_diabetes_model(
+    X_train=X_train,
+    y_train=y_train,
+    hidden_size=200,
+    learning_rate=0.001,
+    batch_size=20,
+    device=DEVICE
+)
+
+trace_files = []
+
+for root, dirs, files in os.walk(PROFILE_DIR):
+    for file in files:
+        if file.endswith(".pt.trace.json") or file.endswith(".json"):
+            trace_files.append(os.path.join(root, file))
+
+print("Number of profiler traces:", len(trace_files))
+
+for file in trace_files:
+    print(file)
+
+%load_ext tensorboard
+%tensorboard --logdir /content/diabetes_profiler
+
+
+!kill 8036
+
+%reload_ext tensorboard
+
+%load_ext tensorboard
+%tensorboard --logdir /content/diabetes_profiler
