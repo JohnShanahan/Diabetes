@@ -1,0 +1,1637 @@
+%pip install -q fastapi uvicorn httpx requests mlflow pytest
+
+
+import hashlib, json, math, os, platform, shutil, subprocess, sys, time, warnings
+from datetime import datetime, timezone
+from importlib.metadata import version
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score, confusion_matrix
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+try:
+    import google.colab  # noqa: F401
+    IN_COLAB = True
+except ImportError:
+    IN_COLAB = False
+
+print("Python ", platform.python_version())
+for pkg in ["torch", "pandas", "numpy", "scikit-learn", "fastapi", "uvicorn", "pydantic", "mlflow"]:
+    print(f"{pkg:<13}", version(pkg))
+print("Running in Colab:", IN_COLAB)
+
+
+
+DATA_SOURCE = "public"                  # "gcs" or "public"
+PROJECT_ID  = "dh-inf-project"   # only needed for "gcs"
+BUCKET_NAME = "diabetes-dh-data"       # only needed for "gcs"
+AUDIT_MY_LAB9_MODEL = True              # if using "gcs": also download and audit gs://BUCKET/model/model.pt
+
+MODEL_NAME    = "diabetes-mlp"
+MODEL_VERSION = "1.0.0"                 # bump this whenever weights OR preprocessing change
+
+# Lab 9 defaults (replace with your best Lab 8 configuration if you have one)
+HIDDEN_SIZE   = 1000
+EPOCHS        = 100
+BATCH_SIZE    = 64
+LEARNING_RATE = 0.001
+SEED          = 42
+THRESHOLD     = 0.5
+# -----------------------------------------------------------------------------
+RAW_URL = "https://raw.githubusercontent.com/JohnShanahan/Diabetes/main/diabetes.csv"
+WORK_DIR  = Path("lab10")
+SERVE_DIR = WORK_DIR / "serving"          # everything you would put in a Git repository
+BUNDLE_DIR = SERVE_DIR / "model_bundle"   # the deployable model artifact
+for d in [SERVE_DIR / "app", SERVE_DIR / "tests" / "fixtures", BUNDLE_DIR]:
+    d.mkdir(parents=True, exist_ok=True)
+
+def set_seed(seed=SEED):
+    torch.manual_seed(seed); np.random.seed(seed)
+set_seed()
+print("Working directory:", WORK_DIR.resolve())
+
+
+
+
+
+
+if DATA_SOURCE == "gcs":
+    assert BUCKET_NAME != "diabetes-dh-data", "Set BUCKET_NAME first."
+    if IN_COLAB:
+        from google.colab import auth
+        auth.authenticate_user()
+    base = f"gs://{BUCKET_NAME}/sharded"
+    df_train = pd.read_csv(f"{base}/train.csv")
+    df_dev   = pd.read_csv(f"{base}/dev.csv")
+    df_test  = pd.read_csv(f"{base}/test.csv")
+    DATA_URI = base
+else:
+    # Load diabetes dataset
+    df_raw = pd.read_csv(RAW_URL)
+
+    # Identify target column: we want 'diabetes_risk' specifically if it exists, otherwise general fallback
+    if "diabetes_risk" in df_raw.columns:
+        target_col = "diabetes_risk"
+    else:
+        target_col = [col for col in df_raw.columns if "risk" in col.lower() or "diabetes" in col.lower()]
+        target_col = target_col[0] if target_col else df_raw.columns[-1]
+
+    # Split with stratification on diabetes target
+    df_train, df_tmp = train_test_split(df_raw, test_size=0.20, random_state=42, stratify=df_raw[target_col])
+    df_dev, df_test  = train_test_split(df_tmp, test_size=0.50, random_state=42, stratify=df_tmp[target_col])
+    DATA_URI = RAW_URL + f" (Diabetes split on {target_col}, random_state=42, stratified 80/10/10)"
+
+# Guard against leakage: ensure splits don't share patient IDs
+id_col = "patient_id" if "patient_id" in df_raw.columns else df_raw.columns[0]
+ids = [set(d[id_col]) for d in (df_train, df_dev, df_test)]
+assert not (ids[0] & ids[1] or ids[0] & ids[2] or ids[1] & ids[2]), "Splits overlap!"
+
+print(f"train {df_train.shape}  dev {df_dev.shape}  test {df_test.shape}")
+print(f"Target column chosen: {target_col}")
+print("\nMissing values in the TRAIN split (raw features):")
+print(df_train.isna().sum().to_string())
+
+
+%%writefile lab10/serving/app/model.py
+"""Model definition shared by training (notebook) and serving (API).
+
+Identical to Sprint 3 Lab 9: the final Linear layer returns a LOGIT.
+Apply torch.sigmoid exactly once, at inference time.
+"""
+import torch
+from torch import nn
+
+ARCHITECTURE_ID = "titanic-mlp-3xsigmoid-logit-v1"
+EXPECTED_KEYS = [f"network.{i}.{p}" for i in (0, 2, 4, 6) for p in ("weight", "bias")]
+
+
+class DiabetesMLP(nn.Module):
+    def __init__(self, input_size: int = 8, hidden_size: int = 1000):
+        super().__init__()
+        self.network = nn.Sequential(
+            nn.Linear(input_size, hidden_size), nn.Sigmoid(),
+            nn.Linear(hidden_size, hidden_size), nn.Sigmoid(),
+            nn.Linear(hidden_size, hidden_size), nn.Sigmoid(),
+            nn.Linear(hidden_size, 1),            # logit, no final sigmoid
+        )
+
+    def forward(self, x):
+        return self.network(x)
+
+
+def audit_state_dict(state: dict, input_size: int = 8) -> dict:
+    """Checks a state_dict BEFORE it is served. Returns a report; report['ok'] is False on any problem."""
+    problems = []
+    keys = list(state.keys())
+    if sorted(keys) != sorted(EXPECTED_KEYS):
+        problems.append(f"unexpected keys: {keys} (a Lab 7/8 model with a final Sigmoid has the same keys; check the metadata)")
+        return {"ok": False, "problems": problems}
+    hidden = int(state["network.0.weight"].shape[0])
+    if state["network.0.weight"].shape[1] != input_size:
+        problems.append(f"input size {state['network.0.weight'].shape[1]} != {input_size}")
+    if tuple(state["network.6.weight"].shape) != (1, hidden):
+        problems.append(f"output layer shape {tuple(state['network.6.weight'].shape)} != (1, {hidden})")
+    n_params = sum(t.numel() for t in state.values())
+    n_nonfinite = int(sum((~torch.isfinite(t)).sum().item() for t in state.values()))
+    if n_nonfinite:
+        problems.append(f"{n_nonfinite:,} of {n_params:,} parameters are NaN/Inf: the model cannot produce valid predictions")
+    return {"ok": not problems, "hidden_size": hidden, "n_params": n_params,
+            "n_nonfinite": n_nonfinite, "problems": problems}
+
+
+
+            sys.path.insert(0, str(SERVE_DIR.resolve()))
+from app.model import DiabetesMLP, audit_state_dict, ARCHITECTURE_ID
+
+lab9_report = None
+if DATA_SOURCE == "gcs" and AUDIT_MY_LAB9_MODEL:
+    from google.cloud import storage
+    blob = storage.Client(project=PROJECT_ID).bucket(BUCKET_NAME).blob("model/model.pt")
+    if blob.exists():
+        blob.download_to_filename(WORK_DIR / "lab9_model.pt")
+        lab9_state = torch.load(WORK_DIR / "lab9_model.pt", map_location="cpu", weights_only=True)
+        lab9_report = audit_state_dict(lab9_state)
+        print("Audit of YOUR gs://.../model/model.pt:", json.dumps(lab9_report, indent=2))
+    else:
+        print("No model/model.pt in your bucket (Lab 9 not run). That is fine: continue.")
+else:
+    print("Skipping the download. The next cell reproduces what Lab 9 would have produced.")
+
+
+
+    def lab9_preprocess_split(df_split, df_train):          # Adapted for Diabetes dataset
+    # Select 8 numeric/encoded features for our input_size = 8
+    # e.g., age, bmi, hours_sleep_per_night, stress_level, fasting_blood_sugar, hba1c_level, blood_pressure_systolic, blood_pressure_diastolic
+    features = ['age', 'bmi', 'hours_sleep_per_night', 'stress_level', 'fasting_blood_sugar', 'hba1c_level', 'blood_pressure_systolic', 'blood_pressure_diastolic']
+    df_processed = df_split[features].copy()
+
+    # Simple median imputation for numerical features if any missing values exist
+    for col in features:
+        df_processed[col] = df_processed[col].fillna(df_train[col].median())
+
+    return df_processed[features]
+
+X9 = StandardScaler().fit_transform(lab9_preprocess_split(df_train, df_train)).astype(np.float32)
+print("NaN values reaching the network:", int(np.isnan(X9).sum()))
+
+# Map "High" to 1.0 and "Low"/"Moderate" to 0.0 for binary classification of diabetes_risk
+y_train_mapped = df_train["diabetes_risk"].map({"High": 1.0, "Moderate": 0.0, "Low": 0.0}).fillna(0.0).values
+
+set_seed()
+m9 = DiabetesMLP(input_size=8, hidden_size=HIDDEN_SIZE)
+opt9, loss9 = torch.optim.Adam(m9.parameters(), lr=LEARNING_RATE), nn.BCEWithLogitsLoss()
+y9 = torch.tensor(y_train_mapped, dtype=torch.float32).unsqueeze(1)
+for i, (xb, yb) in enumerate(torch.utils.data.DataLoader(torch.utils.data.TensorDataset(torch.from_numpy(X9), y9), batch_size=BATCH_SIZE, shuffle=True)):
+    opt9.zero_grad(); loss = loss9(m9(xb), yb); loss.backward(); opt9.step()
+    if i < 3: print(f"batch {i}: loss = {loss.item()}")
+
+print("\nAudit of the reproduced Lab 9 weights:")
+print(json.dumps(audit_state_dict(m9.state_dict(), input_size=8), indent=2))
+
+
+
+one_request = pd.DataFrame([{
+    "age": 28,
+    "bmi": 25.5,
+    "hours_sleep_per_night": 7,
+    "stress_level": 3,
+    "fasting_blood_sugar": 95,
+    "hba1c_level": 5.4,
+    "blood_pressure_systolic": 120,
+    "blood_pressure_diastolic": 80
+}])
+
+print("Training columns:", [
+    'age',
+    'bmi',
+    'hours_sleep_per_night',
+    'stress_level',
+    'fasting_blood_sugar',
+    'hba1c_level',
+    'blood_pressure_systolic',
+    'blood_pressure_diastolic'
+])
+
+print("Request columns:", list(one_request.columns))
+
+
+"""Train-fitted preprocessing shared by training and serving."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+RAW_FIELDS = [
+    "age",
+    "bmi",
+    "hours_sleep_per_night",
+    "stress_level",
+    "fasting_blood_sugar",
+    "hba1c_level",
+    "blood_pressure_systolic",
+    "blood_pressure_diastolic"
+]
+
+FEATURE_ORDER = RAW_FIELDS.copy()
+
+
+class DiabetesPreprocessor:
+
+    VERSION = "diabetes-preprocessing-v1"
+
+    def __init__(self, impute, mean, scale):
+        self.impute = impute
+        self.mean = np.asarray(mean, dtype=np.float32)
+        self.scale = np.asarray(scale, dtype=np.float32)
+
+    # Fit using training data only
+    @classmethod
+    def fit(cls, data):
+
+        X = np.asarray(data[FEATURE_ORDER], dtype=np.float64)
+
+        medians = np.nanmedian(X, axis=0)
+
+        if not np.isfinite(medians).all():
+            raise ValueError("A feature contains no valid training values.")
+
+        missing_rows, missing_cols = np.where(np.isnan(X))
+        X[missing_rows, missing_cols] = medians[missing_cols]
+
+        mean = X.mean(axis=0)
+        scale = X.std(axis=0)
+
+        scale[scale == 0] = 1.0
+
+        impute = dict(zip(FEATURE_ORDER, medians.tolist()))
+
+        return cls(impute, mean, scale)
+
+    # Convert raw patient information into model inputs
+    def encode(self, data):
+
+        if hasattr(data, "to_dict"):
+            rows = data[FEATURE_ORDER].to_dict(orient="records")
+        else:
+            rows = list(data)
+
+        X = np.asarray(
+            [[row.get(col, np.nan) for col in FEATURE_ORDER]
+             for row in rows],
+            dtype=np.float32
+        )
+
+        medians = np.asarray(
+            [self.impute[col] for col in FEATURE_ORDER],
+            dtype=np.float32
+        )
+
+        missing = np.isnan(X)
+        X[missing] = np.broadcast_to(medians, X.shape)[missing]
+
+        if not np.isfinite(X).all():
+            raise ValueError("Input contains invalid numerical values.")
+
+        return X
+
+    # Apply the training statistics
+    def transform(self, data):
+        X = self.encode(data)
+        return ((X - self.mean) / self.scale).astype(np.float32)
+
+    # Save preprocessing information
+    def save(self, path):
+        Path(path).write_text(
+            json.dumps({
+                "version": self.VERSION,
+                "feature_order": FEATURE_ORDER,
+                "impute": self.impute,
+                "mean": self.mean.tolist(),
+                "scale": self.scale.tolist()
+            }, indent=2)
+        )
+
+    # Reload saved preprocessing information
+    @classmethod
+    def load(cls, path):
+        d = json.loads(Path(path).read_text())
+
+        if d["version"] != cls.VERSION:
+            raise ValueError("Preprocessing version mismatch.")
+
+        if d["feature_order"] != FEATURE_ORDER:
+            raise ValueError("Feature order mismatch.")
+
+        return cls(d["impute"], d["mean"], d["scale"])
+
+
+
+        # Write the preprocessing file to the serving directory first
+import os
+from pathlib import Path
+
+preprocessing_code = """
+import json
+from pathlib import Path
+import numpy as np
+
+RAW_FIELDS = [
+    "age",
+    "bmi",
+    "hours_sleep_per_night",
+    "stress_level",
+    "fasting_blood_sugar",
+    "hba1c_level",
+    "blood_pressure_systolic",
+    "blood_pressure_diastolic"
+]
+
+FEATURE_ORDER = RAW_FIELDS.copy()
+
+class DiabetesPreprocessor:
+    VERSION = "diabetes-preprocessing-v1"
+
+    def __init__(self, impute, mean, scale):
+        self.impute = impute
+        self.mean = np.asarray(mean, dtype=np.float32)
+        self.scale = np.asarray(scale, dtype=np.float32)
+
+    @classmethod
+    def fit(cls, data):
+        X = np.asarray(data[FEATURE_ORDER], dtype=np.float64)
+        medians = np.nanmedian(X, axis=0)
+        if not np.isfinite(medians).all():
+            raise ValueError("A feature contains no valid training values.")
+        missing_rows, missing_cols = np.where(np.isnan(X))
+        X[missing_rows, missing_cols] = medians[missing_cols]
+        mean = X.mean(axis=0)
+        scale = X.std(axis=0)
+        scale[scale == 0] = 1.0
+        impute = dict(zip(FEATURE_ORDER, medians.tolist()))
+        return cls(impute, mean, scale)
+
+    def encode(self, data):
+        if hasattr(data, "to_dict"):
+            rows = data[FEATURE_ORDER].to_dict(orient="records")
+        else:
+            rows = list(data)
+        X = np.asarray(
+            [[row.get(col, np.nan) for col in FEATURE_ORDER] for row in rows],
+            dtype=np.float32
+        )
+        medians = np.asarray(
+            [self.impute[col] for col in FEATURE_ORDER],
+            dtype=np.float32
+        )
+        missing = np.isnan(X)
+        X[missing] = np.broadcast_to(medians, X.shape)[missing]
+        if not np.isfinite(X).all():
+            raise ValueError("Input contains invalid numerical values.")
+        return X
+
+    def transform(self, data):
+        X = self.encode(data)
+        return ((X - self.mean) / self.scale).astype(np.float32)
+
+    def save(self, path):
+        Path(path).write_text(
+            json.dumps({
+                "version": self.VERSION,
+                "feature_order": FEATURE_ORDER,
+                "impute": self.impute,
+                "mean": self.mean.tolist(),
+                "scale": self.scale.tolist()
+            }, indent=2)
+        )
+
+    @classmethod
+    def load(cls, path):
+        d = json.loads(Path(path).read_text())
+        if d["version"] != cls.VERSION:
+            raise ValueError("Preprocessing version mismatch.")
+        if d["feature_order"] != FEATURE_ORDER:
+            raise ValueError("Feature order mismatch.")
+        return cls(d["impute"], d["mean"], d["scale"])
+"""
+
+os.makedirs("lab10/serving/app", exist_ok=True)
+with open("lab10/serving/app/preprocessing.py", "w") as f:
+    f.write(preprocessing_code.strip())
+
+import importlib
+import app.preprocessing as pp
+
+importlib.reload(pp)
+
+from app.preprocessing import DiabetesPreprocessor, FEATURE_ORDER
+
+# Fit preprocessing using training data only
+pre = DiabetesPreprocessor.fit(df_train)
+
+print("Imputation values (from train):", pre.impute)
+
+# Independent reference using pandas and scikit-learn
+def reference_pipeline(df, train):
+    d = df[FEATURE_ORDER].copy()
+
+    for col in FEATURE_ORDER:
+        d[col] = d[col].fillna(train[col].median())
+
+    return d.astype(float)
+
+# Fit reference scaler using training data only
+ref_scaler = StandardScaler().fit(
+    reference_pipeline(df_train, df_train)
+)
+
+# Compare our preprocessing with the reference
+for name, d in [("train", df_train), ("dev", df_dev)]:
+    ours = pre.transform(d)
+    ref = ref_scaler.transform(
+        reference_pipeline(d, df_train)
+    )
+
+    print(
+        f"{name}: max |ours - sklearn| = "
+        f"{np.abs(ours - ref).max():.2e}   "
+        f"NaN: {int(np.isnan(ours).sum())}"
+    )
+
+# Row independence: one patient alone equals the same patient in a batch
+row = df_dev.iloc[[5]]
+
+assert np.allclose(
+    pre.transform(row),
+    pre.transform(df_dev)[5:6]
+), "Encoding depends on the batch!"
+
+print("Row-independent encoding: OK")
+
+
+import mlflow
+
+# Configure MLflow tracking
+mlflow.set_tracking_uri(
+    f"sqlite:///{(WORK_DIR / 'mlflow.db').resolve()}"
+)
+
+mlflow.set_experiment("Diabetes_Serving_Lab10")
+
+# Prepare training and development datasets
+X_tr = pre.transform(df_train)
+y_tr = df_train["diabetes_risk"].map({
+    "High": 1.0,
+    "Moderate": 0.0,
+    "Low": 0.0
+}).values.astype(np.float32)
+
+X_dv = pre.transform(df_dev)
+y_dv = df_dev["diabetes_risk"].map({
+    "High": 1.0,
+    "Moderate": 0.0,
+    "Low": 0.0
+}).values.astype(np.float32)
+
+
+def train_model(
+    hidden_size=HIDDEN_SIZE,
+    epochs=EPOCHS,
+    lr=LEARNING_RATE,
+    batch_size=BATCH_SIZE,
+    seed=SEED
+):
+    set_seed(seed)
+
+    model = DiabetesMLP(8, hidden_size)
+
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    crit = nn.BCEWithLogitsLoss()
+
+    loader = torch.utils.data.DataLoader(
+        torch.utils.data.TensorDataset(
+            torch.from_numpy(X_tr),
+            torch.from_numpy(y_tr).unsqueeze(1)
+        ),
+        batch_size=batch_size,
+        shuffle=True,
+        generator=torch.Generator().manual_seed(seed)
+    )
+
+    Xd = torch.from_numpy(X_dv)
+    yd = torch.from_numpy(y_dv).unsqueeze(1)
+
+    for epoch in range(epochs):
+        model.train()
+        total = 0.0
+
+        for xb, yb in loader:
+            opt.zero_grad()
+            loss = crit(model(xb), yb)
+            loss.backward()
+            opt.step()
+
+            total += loss.item() * len(xb)
+
+        model.eval()
+
+        with torch.no_grad():
+            dev_logits = model(Xd)
+            dev_loss = crit(dev_logits, yd).item()
+
+            dev_acc = (
+                (torch.sigmoid(dev_logits) >= THRESHOLD).float()
+                == yd
+            ).float().mean().item()
+
+        mlflow.log_metrics({
+            "train_loss": total / len(X_tr),
+            "dev_loss": dev_loss,
+            "dev_accuracy_epoch": dev_acc
+        }, step=epoch)
+
+    return model
+
+
+# Train and track the model using MLflow
+t0 = time.time()
+
+with mlflow.start_run(
+    run_name=f"{MODEL_NAME}-{MODEL_VERSION}"
+) as run:
+
+    mlflow.log_params({
+        "architecture": ARCHITECTURE_ID,
+        "hidden_size": HIDDEN_SIZE,
+        "epochs": EPOCHS,
+        "batch_size": BATCH_SIZE,
+        "learning_rate": LEARNING_RATE,
+        "seed": SEED,
+        "threshold": THRESHOLD,
+        "preprocessing": DiabetesPreprocessor.VERSION,
+        "data": DATA_SOURCE
+    })
+
+    model = train_model()
+
+    train_seconds = time.time() - t0
+
+    model.eval()
+
+    with torch.no_grad():
+        p_dev = torch.sigmoid(
+            model(torch.from_numpy(X_dv))
+        ).squeeze(1).numpy()
+
+    yhat = (p_dev >= THRESHOLD).astype(int)
+
+    dev_metrics = {
+        "dev_accuracy": accuracy_score(y_dv, yhat),
+        "dev_precision": precision_score(y_dv, yhat, zero_division=0),
+        "dev_recall": recall_score(y_dv, yhat, zero_division=0),
+        "dev_f1": f1_score(y_dv, yhat, zero_division=0),
+        "dev_roc_auc": roc_auc_score(y_dv, p_dev),
+        "majority_baseline_accuracy": float(
+            max(y_dv.mean(), 1 - y_dv.mean())
+        ),
+        "train_seconds": train_seconds
+    }
+
+    mlflow.log_metrics(dev_metrics)
+
+    RUN_ID = run.info.run_id
+
+
+print(f"Trained in {train_seconds:.1f}s | MLflow run {RUN_ID}")
+
+print(json.dumps({
+    k: round(v, 4)
+    for k, v in dev_metrics.items()
+}, indent=2))
+
+print(
+    "Confusion matrix (dev) [[TN FP] [FN TP]]:\n",
+    confusion_matrix(y_dv, yhat)
+)
+
+
+
+report = audit_state_dict(model.state_dict())
+print(json.dumps(report, indent=2))
+assert report["ok"], "Do not continue: this model must not be served."
+
+
+import matplotlib.pyplot as plt
+client = mlflow.tracking.MlflowClient()
+fig, ax = plt.subplots(figsize=(8, 4))
+for key in ["train_loss", "dev_loss"]:
+    hist = client.get_metric_history(RUN_ID, key)
+    ax.plot([h.step for h in hist], [h.value for h in hist], label=key)
+ax.set_xlabel("epoch"); ax.set_ylabel("BCE loss"); ax.set_title("Learning curves (from MLflow)"); ax.legend(); ax.grid(alpha=.3)
+plt.show()
+
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+torch.save(model.state_dict(), BUNDLE_DIR / "model.pt")
+pre.save(BUNDLE_DIR / "preprocessing.json")
+
+metadata = {
+    "model_name": MODEL_NAME,
+    "model_version": MODEL_VERSION,
+    "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    "model": {"architecture": ARCHITECTURE_ID, "framework": "pytorch", "input_size": 8,
+              "hidden_size": HIDDEN_SIZE, "output": "logit (apply sigmoid once)",
+              "feature_order": FEATURE_ORDER, "decision_threshold": THRESHOLD,
+              "positive_class": "survived"},
+    "training": {"data": DATA_URI, "train_rows": int(len(df_train)), "dev_rows": int(len(df_dev)),
+                 "hyperparameters": {"epochs": EPOCHS, "batch_size": BATCH_SIZE,
+                                     "learning_rate": LEARNING_RATE, "seed": SEED},
+                 "mlflow_run_id": RUN_ID, "preprocessing_version": DiabetesPreprocessor.VERSION},
+    "evaluation": {"split": "dev", **{k: round(float(v), 4) for k, v in dev_metrics.items()}},
+    "artifact": {"model_file": "model.pt", "model_sha256": sha256(BUNDLE_DIR / "model.pt")},
+    "environment": {"python": platform.python_version(), "torch": version("torch"), "numpy": version("numpy")},
+    "intended_use": "Teaching example: Titanic survival probability for a single passenger record.",
+    "limitations": "Historical 1912 data (891 passengers); not suitable for decisions about real people.",
+}
+(BUNDLE_DIR / "metadata.json").write_text(json.dumps(metadata, indent=2))
+
+with mlflow.start_run(run_id=RUN_ID):
+    mlflow.log_artifacts(str(BUNDLE_DIR), artifact_path="model_bundle")
+
+for f in sorted(BUNDLE_DIR.iterdir()):
+    print(f"{f.name:<20} {f.stat().st_size/1024:8.1f} KB")
+
+
+reloaded = DiabetesMLP(8, metadata["model"]["hidden_size"])
+reloaded.load_state_dict(torch.load(BUNDLE_DIR / "model.pt", map_location="cpu", weights_only=True), strict=True)
+reloaded.eval()
+pre2 = DiabetesPreprocessor.load(BUNDLE_DIR / "preprocessing.json")
+with torch.inference_mode():
+    p_reload = torch.sigmoid(reloaded(torch.from_numpy(pre2.transform(df_dev)))).squeeze(1).numpy()
+print("max |in-memory - reloaded| =", float(np.abs(p_reload - p_dev).max()))
+assert np.allclose(p_reload, p_dev, atol=1e-6)
+
+
+
+
+%writefile lab10/serving/app/schemas.py
+"""Public request/response contract of the health prediction API (Pydantic v2)."""
+
+from typing import Literal, Optional
+from pydantic import BaseModel, ConfigDict, Field
+
+
+EXAMPLE = {
+    "age": 28,
+    "bmi": 25.5,
+    "hours_sleep_per_night": 7,
+    "stress_level": 3,
+    "fasting_blood_sugar": 95,
+    "hba1c_level": 5.4,
+    "blood_pressure_systolic": 120,
+    "blood_pressure_diastolic": 80
+}
+
+
+class Patient(BaseModel):
+    # Reject unexpected or misspelled input fields.
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [EXAMPLE]}
+    )
+
+    age: int = Field(ge=1, le=120, description="Age in years")
+
+    bmi: float = Field(ge=0, le=100, description="Body mass index")
+
+    hours_sleep_per_night: float = Field(
+        ge=0, le=24,
+        description="Hours of sleep per night"
+    )
+
+    stress_level: float = Field(
+        ge=0, le=10,
+        description="Stress level"
+    )
+
+    fasting_blood_sugar: Optional[float] = Field(
+        default=None, ge=0,
+        description="Fasting blood sugar"
+    )
+
+    hba1c_level: Optional[float] = Field(
+        default=None, ge=0,
+        description="HbA1c level"
+    )
+
+    blood_pressure_systolic: Optional[float] = Field(
+        default=None, ge=0,
+        description="Systolic blood pressure"
+    )
+
+    blood_pressure_diastolic: Optional[float] = Field(
+        default=None, ge=0,
+        description="Diastolic blood pressure"
+    )
+
+
+class Prediction(BaseModel):
+    diabetes_probability: float = Field(ge=0, le=1)
+
+    predicted_class: Literal[0, 1]
+
+    predicted_label: Literal["non_diabetic", "diabetic"]
+
+    threshold: float
+
+    model_version: str
+
+
+class BatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    patients: list[Patient] = Field(
+        min_length=1,
+        max_length=100
+    )
+
+
+class BatchPrediction(BaseModel):
+    model_version: str
+    count: int
+    predictions: list[Prediction]
+
+
+
+    %%writefile lab10/serving/app/main.py
+"""Diabetes prediction inference API.
+
+Run locally: uvicorn app.main:app --port 8000
+(from the serving/ directory)
+
+Docs: http://127.0.0.1:8000/docs
+"""
+
+import hashlib
+import json
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import torch
+from fastapi import FastAPI, HTTPException, Request
+
+from .model import ARCHITECTURE_ID, DiabetesMLP, audit_state_dict
+from .preprocessing import DiabetesPreprocessor
+from .schemas import BatchPrediction, BatchRequest, Patient, Prediction
+
+
+MODEL_DIR = Path(
+    os.getenv(
+        "MODEL_DIR",
+        Path(__file__).resolve().parent.parent / "model_bundle"
+    )
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s"
+)
+
+log = logging.getLogger("diabetes-api")
+STATE: dict = {}
+
+
+def _sha256(path: Path) -> str:
+    """Calculate SHA-256 checksum of a file."""
+    h = hashlib.sha256()
+
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def load_bundle(model_dir: Path):
+    """Load and verify the trained diabetes model bundle."""
+
+    metadata = json.loads(
+        (model_dir / "metadata.json").read_text()
+    )
+
+    # Verify model architecture
+    if metadata["model"]["architecture"] != ARCHITECTURE_ID:
+        raise RuntimeError(
+            f"Unsupported architecture: {metadata['model']['architecture']}"
+        )
+
+    # Verify model checksum
+    if _sha256(model_dir / "model.pt") != metadata["artifact"]["model_sha256"]:
+        raise RuntimeError(
+            "model.pt does not match the checksum in metadata.json"
+        )
+
+    # Load saved model weights
+    state = torch.load(
+        model_dir / "model.pt",
+        map_location="cpu",
+        weights_only=True
+    )
+
+    # Audit model parameters
+    report = audit_state_dict(
+        state,
+        metadata["model"]["input_size"]
+    )
+
+    if not report["ok"]:
+        raise RuntimeError(
+            f"Model failed artifact audit: {report['problems']}"
+        )
+
+    if report["hidden_size"] != metadata["model"]["hidden_size"]:
+        raise RuntimeError(
+            "Hidden size in metadata does not match model weights"
+        )
+
+    # Recreate model architecture
+    model = DiabetesMLP(
+        metadata["model"]["input_size"],
+        report["hidden_size"]
+    )
+
+    model.load_state_dict(state, strict=True)
+    model.eval()
+
+    # Load preprocessing configuration
+    pre = DiabetesPreprocessor.load(
+        model_dir / "preprocessing.json"
+    )
+
+    if pre.feature_order != metadata["model"]["feature_order"]:
+        raise RuntimeError(
+            "Feature order in preprocessing.json does not match metadata.json"
+        )
+
+    return model, pre, metadata
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Load model once when the API starts."""
+
+    torch.set_num_threads(
+        int(os.getenv("TORCH_NUM_THREADS", "1"))
+    )
+
+    model, pre, metadata = load_bundle(MODEL_DIR)
+
+    STATE.update(
+        model=model,
+        pre=pre,
+        metadata=metadata
+    )
+
+    log.info(
+        "Loaded %s v%s from %s",
+        metadata["model_name"],
+        metadata["model_version"],
+        MODEL_DIR
+    )
+
+    yield
+
+    STATE.clear()
+
+
+app = FastAPI(
+    title="Diabetes Prediction Inference API",
+    version="1.0.0",
+    lifespan=lifespan,
+    description="Serves the trained DiabetesMLP model for diabetes risk prediction."
+)
+
+
+@app.middleware("http")
+async def add_timing(request: Request, call_next):
+    """Measure request processing time."""
+
+    start = time.perf_counter()
+
+    response = await call_next(request)
+
+    ms = (time.perf_counter() - start) * 1000
+
+    response.headers["X-Process-Time-ms"] = f"{ms:.2f}"
+
+    if "metadata" in STATE:
+        response.headers["X-Model-Version"] = (
+            STATE["metadata"]["model_version"]
+        )
+
+    # Do not log personal health information
+    log.info(
+        "%s %s -> %s in %.2f ms",
+        request.method,
+        request.url.path,
+        response.status_code,
+        ms
+    )
+
+    return response
+
+
+def _predict(records: list[dict]) -> list[Prediction]:
+    """Generate diabetes predictions for one or more records."""
+
+    meta = STATE["metadata"]
+
+    threshold = meta["model"]["decision_threshold"]
+
+    try:
+        x = torch.from_numpy(
+            STATE["pre"].transform(records)
+        )
+
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc)
+        ) from exc
+
+    with torch.inference_mode():
+
+        # Model returns
+
+
+        # Fix the main.py file directly using a clean, un-nested Python string definition
+import os
+from pathlib import Path
+
+# Ensure preprocessing.py is updated
+pre_py_path = Path("lab10/serving/app/preprocessing.py")
+if pre_py_path.exists():
+    content = pre_py_path.read_text()
+    if "self.feature_order = FEATURE_ORDER" not in content:
+        old_init = "def __init__(self, impute, mean, scale):\n        self.impute = impute"
+        new_init = "def __init__(self, impute, mean, scale):\n        self.impute = impute\n        self.feature_order = FEATURE_ORDER"
+        content = content.replace(old_init, new_init)
+        pre_py_path.write_text(content)
+        print("Successfully fixed preprocessing.py")
+
+main_py_code = '''"""Diabetes prediction inference API.
+
+Run locally: uvicorn app.main:app --port 8000
+(from the serving/ directory)
+
+Docs: http://127.0.0.1:8000/docs
+"""
+
+import hashlib
+import json
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import torch
+from fastapi import FastAPI, HTTPException, Request
+
+from .model import ARCHITECTURE_ID, DiabetesMLP, audit_state_dict
+from .preprocessing import DiabetesPreprocessor
+from .schemas import BatchPrediction, BatchRequest, Patient, Prediction
+
+
+MODEL_DIR = Path(
+    os.getenv(
+        "MODEL_DIR",
+        Path(__file__).resolve().parent.parent / "model_bundle"
+    )
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s"
+)
+
+log = logging.getLogger("diabetes-api")
+STATE: dict = {}
+
+
+def _sha256(path: Path) -> str:
+    """Calculate SHA-256 checksum of a file."""
+    h = hashlib.sha256()
+
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def load_bundle(model_dir: Path):
+    """Load and verify the trained diabetes model bundle."""
+
+    metadata = json.loads(
+        (model_dir / "metadata.json").read_text()
+    )
+
+    # Verify model architecture
+    if metadata["model"]["architecture"] != ARCHITECTURE_ID:
+        raise RuntimeError(
+            f"Unsupported architecture: {metadata["model"]["architecture"]}"
+        )
+
+    # Verify model checksum
+    if _sha256(model_dir / "model.pt") != metadata["artifact"]["model_sha256"]:
+        raise RuntimeError(
+            "model.pt does not match the checksum in metadata.json"
+        )
+
+    # Load saved model weights
+    state = torch.load(
+        model_dir / "model.pt",
+        map_location="cpu",
+        weights_only=True
+    )
+
+    # Audit model parameters
+    report = audit_state_dict(
+        state,
+        metadata["model"]["input_size"]
+    )
+
+    if not report["ok"]:
+        raise RuntimeError(
+            f"Model failed artifact audit: {report["problems"]}"
+        )
+
+    if report["hidden_size"] != metadata["model"]["hidden_size"]:
+        raise RuntimeError(
+            "Hidden size in metadata does not match model weights"
+        )
+
+    # Recreate model architecture
+    model = DiabetesMLP(
+        metadata["model"]["input_size"],
+        report["hidden_size"]
+    )
+
+    model.load_state_dict(state, strict=True)
+    model.eval()
+
+    # Load preprocessing configuration
+    pre = DiabetesPreprocessor.load(
+        model_dir / "preprocessing.json"
+    )
+
+    if pre.feature_order != metadata["model"]["feature_order"]:
+        raise RuntimeError(
+            "Feature order in preprocessing.json does not match metadata.json"
+        )
+
+    return model, pre, metadata
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Load model once when the API starts."""
+
+    torch.set_num_threads(
+        int(os.getenv("TORCH_NUM_THREADS", "1"))
+    )
+
+    model, pre, metadata = load_bundle(MODEL_DIR)
+
+    STATE.update(
+        model=model,
+        pre=pre,
+        metadata=metadata
+    )
+
+    log.info(
+        "Loaded %s v%s from %s",
+        metadata["model_name"],
+        metadata["model_version"],
+        MODEL_DIR
+    )
+
+    yield
+
+    STATE.clear()
+
+    app = FastAPI(
+    title="Diabetes Prediction Inference API",
+    version="1.0.0",
+    lifespan=lifespan,
+    description="Serves the trained DiabetesMLP model for diabetes risk prediction."
+)
+
+
+@app.middleware("http")
+async def add_timing(request: Request, call_next):
+    """Measure request processing time."""
+
+    start = time.perf_counter()
+
+    response = await call_next(request)
+
+    ms = (time.perf_counter() - start) * 1000
+
+    response.headers["X-Process-Time-ms"] = f"{ms:.2f}"
+
+    if "metadata" in STATE:
+        response.headers["X-Model-Version"] = (
+            STATE["metadata"]["model_version"]
+        )
+
+    # Do not log personal health information
+    log.info(
+        "%s %s -> %s in %.2f ms",
+        request.method,
+        request.url.path,
+        response.status_code,
+        ms
+    )
+
+    return response
+
+
+def _predict(records: list[dict]) -> list[Prediction]:
+    """Generate diabetes predictions for one or more records."""
+
+    meta = STATE["metadata"]
+    threshold = meta["model"]["decision_threshold"]
+    model_version = meta["model_version"]
+
+    try:
+        x = torch.from_numpy(
+            STATE["pre"].transform(records)
+        )
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc)
+        ) from exc
+
+    with torch.inference_mode():
+        logits = STATE["model"](x)
+        probabilities = torch.sigmoid(logits).squeeze(1).tolist()
+
+    predictions = []
+    for prob in probabilities:
+        pred_class = 1 if prob >= threshold else 0
+        pred_label = "diabetic" if pred_class == 1 else "non_diabetic"
+        predictions.append(
+            Prediction(
+                diabetes_probability=prob,
+                predicted_class=pred_class,
+                predicted_label=pred_label,
+                threshold=threshold,
+                model_version=model_version
+            )
+        )
+    return predictions
+
+
+@app.get("/health")
+def health_check():
+    if not STATE:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    return {
+        "status": "healthy",
+        "model_name": STATE["metadata"]["model_name"],
+        "model_version": STATE["metadata"]["model_version"]
+    }
+
+
+@app.post("/predict", response_model=Prediction)
+def predict(patient: Patient):
+    if not STATE:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    preds = _predict([patient.model_dump()])
+    return preds[0]
+
+
+@app.post("/predict/batch", response_model=BatchPrediction)
+def predict_batch(request: BatchRequest):
+    if not STATE:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    records = [p.model_dump() for p in request.patients]
+    preds = _predict(records)
+    return BatchPrediction(
+        model_version=STATE["metadata"]["model_version"],
+        count=len(preds),
+        predictions=preds
+    )
+'''
+
+Path("lab10/serving/app/main.py").write_text(main_py_code)
+print("Overwrote lab10/serving/app/main.py with fully completed code.")
+
+# Reload app modules to pick up the updated files
+import sys
+for mod in [
+    m for m in list(sys.modules)
+    if m == "app" or m.startswith("app.")
+]:
+    del sys.modules[mod]
+
+# Set the model bundle directory
+os.environ["MODEL_DIR"] = str(BUNDLE_DIR.resolve())
+
+from fastapi.testclient import TestClient
+from app.main import app
+
+# Example patient record (your 8 model features)
+patient = {
+    "age": 28,
+    "bmi": 25.5,
+    "hours_sleep_per_night": 7,
+    "stress_level": 3,
+    "fasting_blood_sugar": 95,
+    "hba1c_level": 5.4,
+    "blood_pressure_systolic": 120,
+    "blood_pressure_diastolic": 80
+}
+
+# Test the API
+with TestClient(app) as client:
+
+    # Health check
+    print("GET /health ->", client.get("/health").json())
+
+    # Make a diabetes prediction
+    r = client.post("/predict", json=patient)
+
+    print("POST /predict ->", r.status_code, r.json())
+
+    # Display response headers
+    print(
+        "headers ->",
+        {
+            k: v
+            for k, v in r.headers.items()
+            if k.startswith("x-")
+        }
+    )
+
+
+import requests
+server_log = open(WORK_DIR / "server.log", "w")
+server = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
+                          cwd=SERVE_DIR, env={**os.environ, "MODEL_DIR": str(BUNDLE_DIR.resolve())},
+                          stdout=server_log, stderr=subprocess.STDOUT)
+BASE = "http://127.0.0.1:8000"
+for _ in range(60):
+    try:
+        if requests.get(f"{BASE}/health", timeout=1).json().get("model_loaded"):
+            break
+    except requests.ConnectionError:
+        time.sleep(0.5)
+print("Server PID", server.pid, "->", requests.get(f"{BASE}/health").json())
+
+
+!curl -s -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" -d '{"age":28,"bmi":25.5,"hours_sleep_per_night":7,"stress_level":3,"fasting_blood_sugar":95,"hba1c_level":5.4,"blood_pressure_systolic":120,"blood_pressure_diastolic":80}'
+
+
+
+
+import json
+from pathlib import Path
+
+# The running API does not have a GET /model endpoint.
+# Instead, we load the evaluation metrics directly from the model bundle on disk.
+metadata_path = BUNDLE_DIR / "metadata.json"
+if metadata_path.exists():
+    metadata = json.loads(metadata_path.read_text())
+    print(json.dumps(metadata["evaluation"], indent=2))
+else:
+    print("Error: metadata.json not found in the bundle directory.")
+
+
+
+
+    if IN_COLAB:
+    from google.colab import output
+    output.serve_kernel_port_as_iframe(8000, path="/docs")
+else:
+    print("Open API documentation at: http://localhost:8000/docs")
+
+
+# Test cases for DiabetesMLP API
+
+cases = {
+    "valid": patient,
+
+    "negative age": {
+        **patient, "age": -3
+    },
+
+    "invalid BMI": {
+        **patient, "bmi": -5
+    },
+
+    "invalid stress level": {
+        **patient, "stress_level": 15
+    },
+
+    "missing required age": {
+        k: v for k, v in patient.items() if k != "age"
+    },
+
+    "unexpected field": {
+        **patient, "Liver_disease": 1
+    },
+
+    "fasting sugar = null": {
+        **patient, "fasting_blood_sugar": None
+    },
+}
+
+for name, body in cases.items():
+    r = requests.post(f"{BASE}/predict", json=body)
+
+    if r.status_code == 422:
+        result = r.json()["detail"]
+    elif r.status_code == 200:
+        result = r.json()["diabetes_probability"]
+    else:
+        result = r.text
+
+    print(f"{name:<32} -> {r.status_code}  {result}")
+
+
+
+     Create development-set prediction fixtures for DiabetesMLP
+
+fixture = []
+
+FEATURE_ORDER = [
+    "age",
+    "bmi",
+    "hours_sleep_per_night",
+    "stress_level",
+    "fasting_blood_sugar",
+    "hba1c_level",
+    "blood_pressure_systolic",
+    "blood_pressure_diastolic"
+]
+
+for i in range(20):
+
+    raw = df_dev.iloc[i][FEATURE_ORDER].to_dict()
+
+    # Convert missing values to None and NumPy values to Python values
+    raw = {
+        k: (
+            None if pd.isna(v)
+            else v.item() if isinstance(v, np.generic)
+            else v
+        )
+        for k, v in raw.items()
+    }
+
+    fixture.append({
+        "request": raw,
+        "expected_probability": float(p_dev[i])
+    })
+
+# Save test fixtures
+fixture_path = SERVE_DIR / "tests" / "fixtures" / "dev_parity.json"
+fixture_path.parent.mkdir(parents=True, exist_ok=True)
+
+fixture_path.write_text(
+    json.dumps(fixture, indent=2)
+)
+
+print(
+    f"{len(fixture)} parity cases saved; "
+    f"{sum(c['request']['fasting_blood_sugar'] is None for c in fixture)} "
+    "of them have fasting_blood_sugar = null"
+)
+
+
+
+%%writefile lab10/serving/tests/test_api.py
+import json
+import os
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+HERE = Path(__file__).parent
+os.environ.setdefault("MODEL_DIR", str(HERE.parent / "model_bundle"))
+from app.main import app  # noqa: E402
+
+VALID = {"Pclass": 3, "Sex": "female", "Age": 28, "SibSp": 0, "Parch": 0, "Fare": 7.75, "Embarked": "Q"}
+
+
+@pytest.fixture(scope="module")
+def client():
+    with TestClient(app) as c:      # runs startup (bundle load + audit)
+        yield c
+
+
+def test_health(client):
+    assert client.get("/health").json() == {"status": "ok", "model_loaded": True}
+
+
+def test_prediction_contract(client):
+    r = client.post("/predict", json=VALID)
+    assert r.status_code == 200
+    body = r.json()
+    assert 0.0 <= body["survival_probability"] <= 1.0
+    assert body["predicted_class"] == int(body["survival_probability"] >= body["threshold"])
+    assert body["model_version"] == r.headers["x-model-version"]
+
+
+@pytest.mark.parametrize("change", [{"Sex": "other"}, {"Embarked": "X"}, {"Pclass": 4},
+                                    {"Age": -1}, {"Fare": -5}, {"Survived": 1}])
+def test_invalid_input_is_rejected(client, change):
+    assert client.post("/predict", json={**VALID, **change}).status_code == 422
+
+
+def test_missing_required_field(client):
+    body = {k: v for k, v in VALID.items() if k != "Sex"}
+    assert client.post("/predict", json=body).status_code == 422
+
+
+def test_optional_fields_are_imputed(client):
+    r = client.post("/predict", json={**VALID, "Age": None, "Fare": None, "Embarked": None})
+    assert r.status_code == 200
+
+
+def test_repeatable(client):
+    a = client.post("/predict", json=VALID).json()
+    b = client.post("/predict", json=VALID).json()
+    assert a == b
+
+
+def test_batch_equals_single(client):
+    others = [VALID, {**VALID, "Sex": "male", "Pclass": 1}]
+    batch = client.post("/predict/batch", json={"passengers": others}).json()
+    singles = [client.post("/predict", json=p).json() for p in others]
+    assert batch["count"] == 2 and batch["predictions"] == singles
+
+
+def test_batch_limit(client):
+    assert client.post("/predict/batch", json={"passengers": [VALID] * 101}).status_code == 422
+
+
+def test_training_serving_parity(client):
+    cases = json.loads((HERE / "fixtures" / "dev_parity.json").read_text())
+    for case in cases:
+        got = client.post("/predict", json=case["request"]).json()["survival_probability"]
+        assert got == pytest.approx(case["expected_probability"], abs=1e-5), case["request"]
+
+
+
+VALID = {
+    "age": 28,
+    "bmi": 25.5,
+    "hours_sleep_per_night": 7,
+    "stress_level": 3,
+    "fasting_blood_sugar": 95,
+    "hba1c_level": 5.4,
+    "blood_pressure_systolic": 120,
+    "blood_pressure_diastolic": 80
+}
+print("HEALTH:")
+print(requests.get(f"{BASE}/health").json())
+
+print("\nSINGLE PREDICTION:")
+r = requests.post(f"{BASE}/predict", json=VALID)
+print(r.status_code, r.json())
+
+print("\nBATCH PREDICTION:")
+r = requests.post(
+    f"{BASE}/predict/batch",
+    json={"patients": [VALID, VALID]}
+)
+print(r.status_code, r.json())
+
+
+!cd lab10/serving && {sys.executable} -m pytest -q tests 2>&1 | tail -n 15
+
+
+
+
+
+def pin(pkg):
+    return f"{pkg}=={version(pkg).split('+')[0]}"
+
+
+serving_reqs = [
+    pin(p) for p in ["fastapi", "uvicorn", "pydantic", "numpy", "torch"]
+]
+
+(SERVE_DIR / "requirements.txt").write_text(
+    "\n".join(serving_reqs) + "\n"
+)
+
+(SERVE_DIR / "requirements-dev.txt").write_text(
+    "-r requirements.txt\n"
+    + "\n".join(pin(p) for p in ["pytest", "httpx"])
+    + "\n"
+)
+
+(SERVE_DIR / "Dockerfile").write_text("\n".join([
+    "FROM python:3.11-slim",
+    "WORKDIR /srv",
+    "COPY requirements.txt .",
+    "RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt",
+    "COPY app/ app/",
+    "COPY model_bundle/ model_bundle/",
+    "ENV MODEL_DIR=/srv/model_bundle TORCH_NUM_THREADS=1 PORT=8080",
+    "EXPOSE 8080",
+    'CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT}"]'
+]) + "\n")
+
+(SERVE_DIR / ".dockerignore").write_text(
+    "__pycache__/\n*.pyc\ntests/\n.pytest_cache/\n"
+)
+
+readme_lines = [
+    "# Diabetes prediction inference API",
+    "",
+    f"Serves `{MODEL_NAME}` version `{MODEL_VERSION}`.",
+    f"MLflow run: `{RUN_ID}`.",
+    "",
+    "## Run locally",
+    "",
+    "```bash",
+    "pip install -r requirements-dev.txt",
+    "uvicorn app.main:app --port 8000",
+    "```",
+    "",
+    "API documentation: http://127.0.0.1:8000/docs",
+    "",
+    "## Run tests",
+    "",
+    "```bash",
+    "pytest -q tests",
+    "```",
+    "",
+    "## Build Docker image",
+    "",
+    "```bash",
+    "docker build -t diabetes-mlp-api .",
+    "```",
+    "",
+    "## Run Docker container",
+    "",
+    "```bash",
+    "docker run --rm -p 8080:8080 diabetes-mlp-api",
+    "```",
+    "",
+    "## Serving dependencies",
+    "",
+    "- FastAPI",
+    "- Uvicorn",
+    "- Pydantic",
+    "- NumPy",
+    "- PyTorch",
+    "",
+    "Pandas, scikit-learn and MLflow are not required at inference time.",
+    "",
+    "## Limitations",
+    "",
+    "My diabetes prediction model for prokect,"
+]
+
+(SERVE_DIR / "README.md").write_text("\n".join(readme_lines) + "\n")
+
+print("All deployment files created successfully!")
+
+for name in [
+    "requirements.txt",
+    "requirements-dev.txt",
+    "Dockerfile",
+    ".dockerignore",
+    "README.md"
+]:
+    print(f"\n--- {name} ---")
+    print((SERVE_DIR / name).read_text())
+
+
+    
